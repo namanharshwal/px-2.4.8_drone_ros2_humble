@@ -89,18 +89,25 @@ class FlightMovementTester(Node):
         self.hw_attitude_available = False
         self.sim_pos = [0.0, 0.0, 0.0]
 
-        # Current Demanded Commands
+        # Current Demanded Commands (arming state is sourced strictly from PX4 VehicleStatus)
         self.pitch = 0.0
         self.roll = 0.0
         self.yaw_rate = 0.0
         self.throttle = 0.0
-        self.is_armed = False
+        self.hw_armed = False
 
         # 50Hz Offboard Stream Timer
         self.timer = self.create_timer(0.02, self.stream_loop)
 
     def status_cb(self, msg: VehicleStatus):
+        was_armed = self.hw_armed
         self.status = msg
+        self.hw_armed = (msg.arming_state == VehicleStatus.ARMING_STATE_ARMED)
+        if was_armed and not self.hw_armed:
+            self.throttle = 0.0
+            self.pitch = 0.0
+            self.roll = 0.0
+            self.yaw_rate = 0.0
 
     def att_cb(self, msg: VehicleAttitude):
         self.hw_attitude_available = True
@@ -130,7 +137,7 @@ class FlightMovementTester(Node):
         self.cmd_pub.publish(msg)
 
     def arm(self, throttle=0.30):
-        self.is_armed = True
+        """Request Offboard mode and Force-Arm; hw_armed updates only from PX4 VehicleStatus."""
         self.throttle = throttle
         for _ in range(5):
             self.send_cmd(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1.0, 6.0)
@@ -140,7 +147,6 @@ class FlightMovementTester(Node):
             time.sleep(0.01)
 
     def disarm(self):
-        self.is_armed = False
         self.throttle = 0.0
         self.pitch = 0.0
         self.roll = 0.0
@@ -171,7 +177,7 @@ class FlightMovementTester(Node):
             att_msg.q_d = euler_to_quaternion(self.roll, -self.pitch, 0.0)
             att_msg.yaw_sp_move_rate = float(self.yaw_rate)
 
-        if self.is_armed and self.throttle >= 0.20:
+        if self.hw_armed and self.throttle >= 0.20:
             eff_throttle = max(0.30, min(0.60, self.throttle))
             att_msg.thrust_body = [0.0, 0.0, -float(eff_throttle)]
         else:
@@ -210,6 +216,14 @@ def run_test():
     else:
         print("  -> [WARN] Pixhawk status not received yet, streaming commands anyway...")
 
+    def wait_for_arm_state(desired_armed, timeout_sec=5.0):
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            if node.hw_armed == desired_armed and node.status is not None:
+                return True
+        return False
+
     def execute_phase(name, pitch, roll, yaw_rate, throttle, duration_sec, motor_desc):
         node.pitch = pitch
         node.roll = roll
@@ -225,79 +239,100 @@ def run_test():
         start = time.time()
         while time.time() - start < duration_sec:
             rclpy.spin_once(node, timeout_sec=0.05)
+            if not node.hw_armed:
+                print("\n  -> [ABORT] PX4 reported DISARMED during phase! Cutting thrust setpoints and stopping test.")
+                return False
             pos_str = f"Sim Position: X={node.sim_pos[0]:+5.2f}m | Y={node.sim_pos[1]:+5.2f}m | Z={node.sim_pos[2]:5.2f}m"
             sys.stdout.write(f"\r     [TELEMETRY] {pos_str} ")
             sys.stdout.flush()
         print()
+        return True
 
     # Pre-stream for 1 second to establish 50Hz Offboard heartbeat
     print("\n[INIT] Pre-streaming 50Hz Offboard setpoints to Pixhawk...")
     for _ in range(50):
         rclpy.spin_once(node, timeout_sec=0.02)
 
-    # 1. ARM & SYNCHRONIZED IDLE
+    # 1. ARM & WAIT FOR PX4 CONFIRMATION
     print("\n[ACTION] Engaging OFFBOARD Mode & Force-Arming Drone...")
     node.arm(throttle=0.30)
-    execute_phase(
-        "PHASE 1/8: ARM & SYNCHRONIZED IDLE (Ground Bench Check)",
-        pitch=0.0, roll=0.0, yaw_rate=0.0, throttle=0.30, duration_sec=3.0,
-        motor_desc="ALL 4 MOTORS SPINNING AT IDENTICAL 30% SPEED (Zero differential torque, reset_integral=True)"
-    )
+    if not wait_for_arm_state(True, timeout_sec=5.0):
+        last_state = node.status.arming_state if node.status else "NO STATUS RECEIVED"
+        safety_state = ("UNLOCKED" if node.status.safety_off else "LOCKED") if node.status else "UNKNOWN"
+        print(f"\n[ERROR] PX4 did not enter ARMING_STATE_ARMED (last state: {last_state}, safety: {safety_state}).")
+        print("        Aborting thrust phases. Check preflight health checks, safety switch, and uXRCE-DDS link.")
+        node.disarm()
+        for _ in range(15):
+            rclpy.spin_once(node, timeout_sec=0.04)
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        sys.exit(1)
 
-    # 2. CLIMB UP (+Z)
-    execute_phase(
-        "PHASE 2/8: CLIMB UPWARDS (Vertical Ascent)",
-        pitch=0.0, roll=0.0, yaw_rate=0.0, throttle=0.45, duration_sec=3.5,
-        motor_desc="ALL 4 MOTORS ACCELERATE EQUALLY (+45% Power) -> Drone climbs vertically into air"
-    )
+    print("  -> [OK] PX4 confirmed ARMING_STATE_ARMED. Starting thrust phases.")
 
-    # 3. FLY FORWARD (+X)
-    execute_phase(
-        "PHASE 3/8: MOVE FORWARD (+X Direction)",
-        pitch=-0.22, roll=0.0, yaw_rate=0.0, throttle=0.38, duration_sec=3.0,
-        motor_desc="REAR MOTORS (M2, M4) THROTTLE UP | FRONT MOTORS (M1, M3) THROTTLE DOWN -> Pitch down & translate +X"
-    )
+    phases = [
+        (
+            "PHASE 1/8: ARM & SYNCHRONIZED IDLE (Ground Bench Check)",
+            0.0, 0.0, 0.0, 0.30, 3.0,
+            "ALL 4 MOTORS SPINNING AT IDENTICAL 30% SPEED (Zero differential torque, reset_integral=True)"
+        ),
+        (
+            "PHASE 2/8: CLIMB UPWARDS (Vertical Ascent)",
+            0.0, 0.0, 0.0, 0.45, 3.5,
+            "ALL 4 MOTORS ACCELERATE EQUALLY (+45% Power) -> Drone climbs vertically into air"
+        ),
+        (
+            "PHASE 3/8: MOVE FORWARD (+X Direction)",
+            -0.22, 0.0, 0.0, 0.38, 3.0,
+            "REAR MOTORS (M2, M4) THROTTLE UP | FRONT MOTORS (M1, M3) THROTTLE DOWN -> Pitch down & translate +X"
+        ),
+        (
+            "PHASE 4/8: MOVE BACKWARD (-X Direction)",
+            +0.22, 0.0, 0.0, 0.38, 3.0,
+            "FRONT MOTORS (M1, M3) THROTTLE UP | REAR MOTORS (M2, M4) THROTTLE DOWN -> Pitch up & translate -X"
+        ),
+        (
+            "PHASE 5/8: ROLL LEFT (+Y Lateral Movement)",
+            0.0, -0.22, 0.0, 0.38, 3.0,
+            "RIGHT MOTORS (M1, M4) THROTTLE UP | LEFT MOTORS (M2, M3) THROTTLE DOWN -> Roll left & translate +Y"
+        ),
+        (
+            "PHASE 6/8: ROLL RIGHT (-Y Lateral Movement)",
+            0.0, +0.22, 0.0, 0.38, 3.0,
+            "LEFT MOTORS (M2, M3) THROTTLE UP | RIGHT MOTORS (M1, M4) THROTTLE DOWN -> Roll right & translate -Y"
+        ),
+        (
+            "PHASE 7/8: YAW HEADING ROTATION (Left CCW Turn)",
+            0.0, 0.0, +1.0, 0.35, 2.5,
+            "CW MOTORS (M3, M4) ACCELERATE | CCW MOTORS (M1, M2) DECELERATE -> Reactive yaw rotation"
+        ),
+        (
+            "PHASE 8/8: DESCEND DOWNWARDS & LAND",
+            0.0, 0.0, 0.0, 0.30, 3.5,
+            "ALL MOTORS RETURN TO 30% IDLE -> Drone descends smoothly to ground landing gear"
+        ),
+    ]
 
-    # 4. FLY BACKWARD (-X)
-    execute_phase(
-        "PHASE 4/8: MOVE BACKWARD (-X Direction)",
-        pitch=+0.22, roll=0.0, yaw_rate=0.0, throttle=0.38, duration_sec=3.0,
-        motor_desc="FRONT MOTORS (M1, M3) THROTTLE UP | REAR MOTORS (M2, M4) THROTTLE DOWN -> Pitch up & translate -X"
-    )
-
-    # 5. FLY LEFT (+Y)
-    execute_phase(
-        "PHASE 5/8: ROLL LEFT (+Y Lateral Movement)",
-        pitch=0.0, roll=-0.22, yaw_rate=0.0, throttle=0.38, duration_sec=3.0,
-        motor_desc="RIGHT MOTORS (M1, M4) THROTTLE UP | LEFT MOTORS (M2, M3) THROTTLE DOWN -> Roll left & translate +Y"
-    )
-
-    # 6. FLY RIGHT (-Y)
-    execute_phase(
-        "PHASE 6/8: ROLL RIGHT (-Y Lateral Movement)",
-        pitch=0.0, roll=+0.22, yaw_rate=0.0, throttle=0.38, duration_sec=3.0,
-        motor_desc="LEFT MOTORS (M2, M3) THROTTLE UP | RIGHT MOTORS (M1, M4) THROTTLE DOWN -> Roll right & translate -Y"
-    )
-
-    # 7. YAW HEADING TURN (CCW / CW)
-    execute_phase(
-        "PHASE 7/8: YAW HEADING ROTATION (Left CCW Turn)",
-        pitch=0.0, roll=0.0, yaw_rate=+1.0, throttle=0.35, duration_sec=2.5,
-        motor_desc="CW MOTORS (M3, M4) ACCELERATE | CCW MOTORS (M1, M2) DECELERATE -> Reactive yaw rotation"
-    )
-
-    # 8. DESCEND DOWN & LAND (-Z)
-    execute_phase(
-        "PHASE 8/8: DESCEND DOWNWARDS & LAND",
-        pitch=0.0, roll=0.0, yaw_rate=0.0, throttle=0.30, duration_sec=3.5,
-        motor_desc="ALL MOTORS RETURN TO 30% IDLE -> Drone descends smoothly to ground landing gear"
-    )
+    all_passed = True
+    for phase_args in phases:
+        if not execute_phase(*phase_args):
+            all_passed = False
+            break
 
     # 9. SAFE DISARM & CUT
     print("\n[ACTION] EMERGENCY DISARM & SAFE MOTOR SHUTDOWN...")
     node.disarm()
-    for _ in range(25):
-        rclpy.spin_once(node, timeout_sec=0.04)
+    disarmed_ok = wait_for_arm_state(False, timeout_sec=3.0)
+    if not disarmed_ok:
+        print("  -> [WARN] PX4 did not confirm disarm within 3s! Verify motors and disconnect battery if needed.")
+
+    if not all_passed:
+        print("\n[FAIL] Test sequence aborted before completion because vehicle was not armed.")
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        sys.exit(1)
 
     print("\n========================================================================")
     print("      ALL MOVEMENT & MOTOR TESTS COMPLETED SUCCESSFULLY!                ")
@@ -306,7 +341,7 @@ def run_test():
     print("      - Roll LEFT / RIGHT: Verified (Y lateral translation & motor delta)")
     print("      - Yaw ROTATION: Verified (heading rotation)                       ")
     print("      - Descend & Land: Verified (smooth touchdown & ground clamp)      ")
-    print("      - Disarm: Verified (100% throttle cut, all motors stopped)        ")
+    print(f"      - Disarm: {'Confirmed by PX4' if disarmed_ok else 'UNCONFIRMED (check hardware)'}")
     print("========================================================================\n")
 
     node.destroy_node()

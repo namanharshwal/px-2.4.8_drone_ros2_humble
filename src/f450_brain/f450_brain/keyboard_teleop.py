@@ -125,8 +125,7 @@ class KeyboardTeleop(Node):
         self.throttle = 0.0       # 0.0 to 0.60
         self.yaw_rate = 0.0       # rad/s
 
-        # Flight State
-        self.is_armed_commanded = False
+        # Flight State (arming state is sourced strictly from PX4 VehicleStatus)
         self.hw_armed = False
         self.nav_state = 0
         self.mode_str = "STANDBY"
@@ -139,7 +138,14 @@ class KeyboardTeleop(Node):
         self.get_logger().info("Keyboard Teleop ready. 50Hz Offboard Engine active.")
 
     def status_cb(self, msg: VehicleStatus):
+        was_armed = self.hw_armed
         self.hw_armed = (msg.arming_state == VehicleStatus.ARMING_STATE_ARMED)
+        if was_armed and not self.hw_armed:
+            # PX4 disarmed externally (e.g. auto-disarm or failsafe); clear demanded setpoints
+            self.throttle = 0.0
+            self.pitch = 0.0
+            self.roll = 0.0
+            self.yaw_rate = 0.0
         self.nav_state = msg.nav_state
         if msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD:
             self.mode_str = "OFFBOARD"
@@ -175,8 +181,7 @@ class KeyboardTeleop(Node):
         self.cmd_pub.publish(msg)
 
     def trigger_arm(self, initial_throttle=0.30):
-        """Engage Offboard mode and Force-Arm drone so all 4 motors start spinning reliably."""
-        self.is_armed_commanded = True
+        """Engage Offboard mode and request Force-Arm; hw_armed updates only from PX4 VehicleStatus."""
         self.throttle = max(initial_throttle, self.throttle)
         for _ in range(5):
             self.send_cmd(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1.0, 6.0)
@@ -187,7 +192,6 @@ class KeyboardTeleop(Node):
 
     def trigger_disarm(self):
         """Safe disarm and motor stop."""
-        self.is_armed_commanded = False
         self.throttle = 0.0
         self.pitch = 0.0
         self.roll = 0.0
@@ -212,7 +216,7 @@ class KeyboardTeleop(Node):
 
         # 2. Attitude & Motor Thrust Setpoint to PX4
         att_msg = VehicleAttitudeSetpoint()
-        active_thrust = (self.is_armed_commanded or self.hw_armed or self.throttle > 0.05)
+        active_thrust = self.hw_armed and self.throttle > 0.05
 
         # Grounded idle check (bench / arming state)
         # Prevents attitude PID integral windup on uneven surfaces so all 4 motors spin at 100% identical speed!
@@ -251,8 +255,8 @@ class KeyboardTeleop(Node):
     def print_hud(self):
         pitch_deg = self.pitch * 57.2958
         roll_deg = self.roll * 57.2958
-        thrust_pct = int(self.throttle * 100) if (self.is_armed_commanded or self.hw_armed or self.throttle > 0.05) else 0
-        arm_status = "ARMED (SPINNING)" if (self.is_armed_commanded or self.hw_armed or self.throttle >= 0.20) else "DISARMED (IDLE)"
+        thrust_pct = int(self.throttle * 100) if (self.hw_armed and self.throttle > 0.05) else 0
+        arm_status = "ARMED (SPINNING)" if self.hw_armed else "DISARMED (IDLE)"
         alt_str = f"{self.sim_altitude:4.1f}m"
         status_line = (
             f" [FLIGHT] Alt: {alt_str} | Throttle: {thrust_pct:2d}% | Pitch: {pitch_deg:+5.1f}° | Roll: {roll_deg:+5.1f}° | "
@@ -299,7 +303,7 @@ def main():
 
             # AUTO-TAKEOFF / HOVER / LEVEL : [SPACE]
             if key == ' ':
-                if not node.is_armed_commanded and not node.hw_armed:
+                if not node.hw_armed:
                     print("\n[ACTION] AUTO-TAKEOFF: Arming Drone & Climbing to 1.5m Hover...")
                     node.trigger_arm(initial_throttle=0.38)
                 else:
@@ -311,7 +315,7 @@ def main():
 
             # CLIMB UPWARDS (Throttle UP) : [I] or [UP ARROW]
             elif k == 'i' or key == '\x1b[A':
-                if not node.is_armed_commanded and not node.hw_armed:
+                if not node.hw_armed:
                     print("\n[ACTION] Climbing Upwards -> Auto-Arming Drone...")
                     node.trigger_arm(initial_throttle=0.35)
                 else:
@@ -319,35 +323,35 @@ def main():
 
             # DESCEND DOWNWARDS (Throttle DOWN) : [K] or [DOWN ARROW]
             elif k == 'k' or key == '\x1b[B':
-                if node.is_armed_commanded or node.hw_armed:
+                if node.hw_armed:
                     node.throttle = max(0.30, node.throttle - 0.05)
                 else:
                     node.throttle = 0.0
 
             # FLY FORWARD : [W]
             elif k == 'w':
-                if not node.is_armed_commanded and not node.hw_armed:
+                if not node.hw_armed:
                     print("\n[ACTION] Flying Forward -> Auto-Arming Drone...")
                     node.trigger_arm(initial_throttle=0.35)
                 node.pitch = max(-0.35, node.pitch - 0.07)
 
             # FLY BACKWARD : [S]
             elif k == 's':
-                if not node.is_armed_commanded and not node.hw_armed:
+                if not node.hw_armed:
                     print("\n[ACTION] Flying Backward -> Auto-Arming Drone...")
                     node.trigger_arm(initial_throttle=0.35)
                 node.pitch = min(0.35, node.pitch + 0.07)
 
             # FLY LEFT : [A]
             elif k == 'a':
-                if not node.is_armed_commanded and not node.hw_armed:
+                if not node.hw_armed:
                     print("\n[ACTION] Flying Left -> Auto-Arming Drone...")
                     node.trigger_arm(initial_throttle=0.35)
                 node.roll = max(-0.35, node.roll - 0.07)
 
             # FLY RIGHT : [D]
             elif k == 'd':
-                if not node.is_armed_commanded and not node.hw_armed:
+                if not node.hw_armed:
                     print("\n[ACTION] Flying Right -> Auto-Arming Drone...")
                     node.trigger_arm(initial_throttle=0.35)
                 node.roll = min(0.35, node.roll + 0.07)
